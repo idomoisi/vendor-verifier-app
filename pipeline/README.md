@@ -75,5 +75,5 @@ databricks workspace import "$WS/coralogix_vendor_pipeline" \
 
 ```bash
 pip install pytest
-pytest test_vendor_verifier_similarity.py -v
+pytest test_vendor_verifier_similarity.py test_alias_insert.py -v
 ```

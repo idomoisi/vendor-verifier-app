@@ -9,6 +9,7 @@ Uses the GitHub REST API to:
 
 from __future__ import annotations
 
+import ast
 import base64
 import logging
 import os
@@ -311,29 +312,168 @@ def _open_pr(token: str, title: str, body: str, head: str) -> str:
     return resp.json()["html_url"]
 
 
-def _edit_device_py_alias(content: str, existing_enum: str, alias_name: str) -> str:
-    """Add alias_name to VENDOR_ALIASES entry for existing_enum in device.py."""
-    existing_entry = f"Vendor.{existing_enum}: ("
-    new_alias_line = f'        "{alias_name}",\n'
+def _quote_py_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
+
+def _find_matching_close(content: str, open_idx: int) -> int:
+    """Index of the bracket closing the one at open_idx, skipping strings and comments."""
+    closers = {"(": ")", "{": "}", "[": "]"}
+    stack: list[str] = []
+    i, n = open_idx, len(content)
+    while i < n:
+        ch = content[i]
+        if ch == "#":
+            newline = content.find("\n", i)
+            i = n if newline == -1 else newline
+            continue
+        if ch in "\"'":
+            i += 1
+            while i < n and content[i] != ch:
+                i += 2 if content[i] == "\\" else 1
+            i += 1
+            continue
+        if ch in closers:
+            stack.append(closers[ch])
+        elif ch in ")}]":
+            if not stack or stack.pop() != ch:
+                raise ValueError("Unbalanced brackets in device.py")
+            if not stack:
+                return i
+        i += 1
+    raise ValueError("Unbalanced brackets in device.py")
+
+
+def _vendor_aliases_span(content: str) -> tuple[int, int]:
+    """(open, close) indexes of the VENDOR_ALIASES dict braces."""
+    match = re.search(r"^VENDOR_ALIASES\b[^\n=]*=\s*\{", content, re.MULTILINE)
+    if not match:
+        raise ValueError("Could not find VENDOR_ALIASES in device.py")
+    open_idx = match.end() - 1
+    return open_idx, _find_matching_close(content, open_idx)
+
+
+def _vendor_alias_entries(content: str) -> list[tuple[str, ast.expr]]:
+    for node in ast.parse(content).body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "VENDOR_ALIASES" for t in targets) and isinstance(
+            node.value, ast.Dict
+        ):
+            return [
+                (ast.unparse(key), value)
+                for key, value in zip(node.value.keys, node.value.values)
+                if key is not None
+            ]
+    raise ValueError("Could not find VENDOR_ALIASES in device.py")
+
+
+def _verify_alias_edit(before: str, after: str, existing_enum: str, alias_name: str) -> None:
+    """Fail unless alias_name is now in Vendor.existing_enum's tuple and nothing else changed."""
+    target_key = f"Vendor.{existing_enum}"
+    try:
+        before_entries = _vendor_alias_entries(before)
+        after_entries = _vendor_alias_entries(after)
+    except SyntaxError as exc:
+        raise ValueError(f"Alias edit produced invalid Python: {exc}") from exc
+
+    def others(entries: list[tuple[str, ast.expr]]) -> list[tuple[str, str]]:
+        return [(key, ast.dump(value)) for key, value in entries if key != target_key]
+
+    def target_values(entries: list[tuple[str, ast.expr]]) -> list[list[str]]:
+        return [list(ast.literal_eval(value)) for key, value in entries if key == target_key]
+
+    if others(before_entries) != others(after_entries):
+        raise ValueError(
+            f'Alias edit for "{alias_name}" changed a VENDOR_ALIASES entry other than {target_key}'
+        )
+    before_target = target_values(before_entries)
+    expected = [before_target[0] + [alias_name]] if before_target else [[alias_name]]
+    if target_values(after_entries) != expected:
+        raise ValueError(f'Alias "{alias_name}" did not land in the {target_key} tuple')
+
+
+def _edit_device_py_alias(content: str, existing_enum: str, alias_name: str) -> str:
+    """Add alias_name to the VENDOR_ALIASES tuple of Vendor.existing_enum in device.py.
+
+    The entry is located inside the VENDOR_ALIASES dict and its tuple is found by
+    bracket matching, so single-line and multi-line tuples both work. The result is
+    re-parsed to confirm the alias landed on the target and no other entry changed.
+    """
     if f'"{alias_name}"' in content:
         raise ValueError(f'Alias "{alias_name}" already exists in VENDOR_ALIASES')
 
-    if existing_entry in content:
-        # Append to existing tuple: insert before the closing ),
-        close = content.index(existing_entry)
-        # Find the closing paren of this tuple entry
-        close_paren_idx = content.index("\n    ),", close)
-        content = content[:close_paren_idx] + "\n" + new_alias_line + "    )," + content[close_paren_idx + len("\n    ),"):]
-    else:
-        # No existing entry — create a new one at the end of VENDOR_ALIASES
-        aliases_close = "}\n\nassert all(\n    isinstance(value, tuple)"
-        if aliases_close not in content:
-            raise ValueError("Could not find end of VENDOR_ALIASES in device.py")
-        new_entry = f'    Vendor.{existing_enum}: (\n        "{alias_name}",\n    ),\n'
-        content = content.replace(aliases_close, new_entry + aliases_close)
+    quoted = _quote_py_string(alias_name)
+    dict_open, dict_close = _vendor_aliases_span(content)
+    key_matches = list(
+        re.finditer(
+            rf"^([ \t]*)Vendor\.{re.escape(existing_enum)}[ \t]*:[ \t]*\(",
+            content[dict_open:dict_close],
+            re.MULTILINE,
+        )
+    )
+    if len(key_matches) > 1:
+        raise ValueError(f"Vendor.{existing_enum} appears more than once in VENDOR_ALIASES")
 
-    return content
+    if not key_matches:
+        line_start = content.rfind("\n", 0, dict_close) + 1
+        new_entry = f"    Vendor.{existing_enum}: (\n        {quoted},\n    ),\n"
+        if content[line_start:dict_close].strip():
+            edited = content[:dict_close] + "\n" + new_entry + content[dict_close:]
+        else:
+            edited = content[:line_start] + new_entry + content[line_start:]
+        _verify_alias_edit(content, edited, existing_enum, alias_name)
+        return edited
+
+    match = key_matches[0]
+    key_indent = match.group(1)
+    tuple_open = dict_open + match.end() - 1
+    tuple_close = _find_matching_close(content, tuple_open)
+    inner = content[tuple_open + 1 : tuple_close]
+
+    close_line_start = content.rfind("\n", 0, tuple_close) + 1
+    closes_on_own_line = "\n" in inner and not content[close_line_start:tuple_close].strip()
+
+    if closes_on_own_line:
+        body = inner.rstrip()
+        item_indent = key_indent + "    "
+        for line in reversed(body.splitlines()):
+            if line.strip() and not line.strip().startswith("#"):
+                item_indent = line[: len(line) - len(line.lstrip())]
+                break
+        if body.strip() and not body.endswith((",", "(")):
+            body += ","
+        edited = (
+            content[: tuple_open + 1] + body + f"\n{item_indent}{quoted},\n"
+            + content[close_line_start:]
+        )
+    else:
+        text = inner.strip().rstrip(",").rstrip()
+        edited = (
+            content[: tuple_open + 1] + (f"{text}, {quoted}" if text else quoted)
+            + content[tuple_close:]
+        )
+        line_start = content.rfind("\n", 0, tuple_open) + 1
+        line_end = edited.find("\n", tuple_open)
+        if len(edited[line_start : line_end if line_end != -1 else None]) > 88:
+            try:
+                existing = list(ast.literal_eval(content[tuple_open : tuple_close + 1]))
+            except (ValueError, SyntaxError):
+                existing = None
+            if existing is not None and all(isinstance(item, str) for item in existing):
+                item_indent = key_indent + "    "
+                items = "".join(f"{item_indent}{_quote_py_string(s)},\n" for s in [*existing, alias_name])
+                edited = (
+                    content[: tuple_open + 1] + "\n" + items + key_indent
+                    + content[tuple_close:]
+                )
+
+    _verify_alias_edit(content, edited, existing_enum, alias_name)
+    return edited
 
 
 _MANUF_SECTION_ANCHOR = "\n\n    # Vendors from manuf file #"
